@@ -4,6 +4,9 @@ import obsidianmd from "eslint-plugin-obsidianmd";
 import globals from "globals";
 
 export default defineConfig([
+	{
+		ignores: ["mistral-chat/**"],
+	},
 	...obsidianmd.configs.recommended,
 	{
 		files: ["src/**/*.ts"],
