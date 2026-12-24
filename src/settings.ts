@@ -1,3 +1,8 @@
+import { conversationSearchDir } from './agents/resume';
+import { agents, agentLabels } from './agents';
+import * as os from 'os';
+import { resolveAgentKind, shouldShowResumeWarning, supportsConfigDir } from './AgentProfile';
+import type { AgentKind } from './types';
 import { App, PluginSettingTab, Setting, Notice } from 'obsidian';
 import type ClaudeCodeTabsPlugin from './main';
 import type { CliProfile, SessionListDensity } from './types';
@@ -130,8 +135,51 @@ export class ClaudeCodeTabsSettingTab extends PluginSettingTab {
 					.setValue(profile.executablePath)
 					.onChange(async (value) => {
 						profile.executablePath = value.trim() || profile.id;
+						renderAgentSettings();
 						await this.plugin.saveSettings();
 					}));
+
+			const agentSetting = new Setting(containerEl)
+				.setName('Agent kind')
+				.addDropdown((dropdown) => dropdown
+					.addOption('auto', 'Auto detect')
+					.addOptions(agentLabels)
+					.setValue(profile.agentKind ?? 'auto')
+					.onChange(async (value) => {
+						profile.agentKind = value as AgentKind;
+						renderAgentSettings();
+						await this.plugin.saveSettings();
+					}));
+
+			const configDirContainer = containerEl.createDiv();
+			const renderAgentSettings = () => {
+				const kind = resolveAgentKind(profile);
+				const label = agentLabels[kind];
+				const description = 'Controls conversation resume, agent hooks, and screen detection.';
+				agentSetting.setDesc((profile.agentKind ?? 'auto') === 'auto'
+					? `Auto detect: ${label}. ${description}` : description);
+				resumeWarning.toggleClass('is-hidden', !shouldShowResumeWarning(profile));
+
+				configDirContainer.empty();
+				if (!supportsConfigDir(kind)) return;
+				const configSetting = new Setting(configDirContainer)
+					.setName('Configuration directory')
+					.addText((text) => text
+						.setPlaceholder('~/' + agents[kind].config?.directory)
+						.setValue(profile.configDir ?? '')
+						.onChange(async (value) => {
+							profile.configDir = value.trim() || undefined;
+							updateSearchDir();
+							await this.plugin.saveSettings();
+						}));
+				const updateSearchDir = () => {
+					const dir = conversationSearchDir(profile, os.homedir());
+					const lookup = dir ? `Enter the same configuration directory your wrapper uses. TAT looks for conversations in ${dir}.`
+						: 'The saved resume strategy disables conversation lookup.';
+					configSetting.setDesc(`${lookup} A non-default absolute directory also applies at launch.`);
+				};
+				updateSearchDir();
+			};
 
 			new Setting(containerEl)
 				.setName('Default args')
@@ -151,8 +199,15 @@ export class ClaudeCodeTabsSettingTab extends PluginSettingTab {
 					.setValue(profile.supportsResume)
 					.onChange(async (value) => {
 						profile.supportsResume = value;
+						resumeWarning.toggleClass('is-hidden', !shouldShowResumeWarning(profile));
 						await this.plugin.saveSettings();
 					}));
+
+			const resumeWarning = containerEl.createDiv({
+				cls: 'tat-resume-warning',
+				text: agents.none.warning
+			});
+			renderAgentSettings();
 
 			new Setting(containerEl)
 				.setName('Resume args')
@@ -201,6 +256,28 @@ export class ClaudeCodeTabsSettingTab extends PluginSettingTab {
 						this.plugin.refreshSessionSidebars();
 					});
 			});
+
+		new Setting(containerEl).setName('Keyboard').setHeading();
+
+		new Setting(containerEl)
+			.setName('Shift+Enter inserts a new line')
+			.setDesc('Sends Option+Enter (Esc then Return), which Claude Code reads as a new line. Turn off to make Shift+Enter submit like Enter.')
+			.addToggle((toggle) => toggle
+				.setValue(this.plugin.settings.shiftEnterNewline)
+				.onChange(async (value) => {
+					this.plugin.settings.shiftEnterNewline = value;
+					await this.plugin.saveSettings();
+				}));
+
+		new Setting(containerEl)
+			.setName('macOS line navigation keys')
+			.setDesc('Cmd+Left and Cmd+Right move to the start and end of the line. Option+Left and Option+Right move by word. Turn off to leave Cmd shortcuts to Obsidian and restore default word navigation.')
+			.addToggle((toggle) => toggle
+				.setValue(this.plugin.settings.macLineNavigation)
+				.onChange(async (value) => {
+					this.plugin.settings.macLineNavigation = value;
+					await this.plugin.saveSettings();
+				}));
 
 		new Setting(containerEl).setName('Terminal appearance').setHeading();
 
@@ -263,6 +340,22 @@ export class ClaudeCodeTabsSettingTab extends PluginSettingTab {
 				}));
 
 		new Setting(containerEl)
+			.setName('Use WebGL renderer')
+			.setDesc(
+				'GPU-accelerated terminal rendering. Turn off if you see garbled or stale ' +
+				'characters, especially with CJK text or across multiple tabs — a known ' +
+				'xterm.js bug (xtermjs/xterm.js#6014) where tabs sharing a glyph cache can ' +
+				"corrupt each other. Off uses xterm's DOM renderer instead."
+			)
+			.addToggle((toggle) => toggle
+				.setValue(this.plugin.settings.enableWebglRenderer)
+				.onChange(async (value) => {
+					this.plugin.settings.enableWebglRenderer = value;
+					await this.plugin.saveSettings();
+					this.plugin.applyTerminalAppearanceToOpenSessions();
+				}));
+
+		new Setting(containerEl)
 			.setName('Sync terminal clipboard')
 			.setDesc('Forward terminal copy events to system clipboard.')
 			.addToggle((toggle) => toggle
@@ -283,6 +376,16 @@ export class ClaudeCodeTabsSettingTab extends PluginSettingTab {
 				}));
 
 		new Setting(containerEl).setName('Agent hook notifications').setHeading();
+
+		new Setting(containerEl)
+			.setName('Install managed hooks')
+			.setDesc('Write ~/.grok/hooks/terminal-agent-tabs.json on Grok launch and add the terminal-agent-tabs entry to ~/.gemini/config/hooks.json on agy launch. The hook command runs only inside TAT tabs. Turn off to leave files untouched. New Grok and agy tabs use titles and screens for activity, without replies, completion alerts or new conversation ID capture.')
+			.addToggle(toggle => toggle
+				.setValue(this.plugin.settings.installManagedHooks)
+				.onChange(async value => {
+					this.plugin.settings.installManagedHooks = value;
+					await this.plugin.saveSettings();
+				}));
 
 		new Setting(containerEl)
 			.setName('Enable hook notifications')

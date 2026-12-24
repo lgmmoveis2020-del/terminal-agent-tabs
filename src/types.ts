@@ -1,3 +1,5 @@
+import type { StoredIds } from './agents/ids';
+import type { ResolvedAgentKind } from './AgentProfile';
 import type { ChildProcess } from 'child_process';
 import type { Writable } from 'stream';
 import type { WriteStream } from 'fs';
@@ -30,11 +32,13 @@ export type SessionListDensity = 'compact' | 'normal';
 /**
  * Tier1 logical-resume strategy for a CLI profile (Phase 2).
  * - 'assign-id': assign a deterministic --session-id on launch, resume it by id (Claude).
- * - 'continue-latest': resume the most recent session scoped to the cwd (Codex).
+ * - 'continue-latest': resume by ID or use the cwd picker on restore and latest on API resume (Codex).
  * - 'none': no automatic resume (plain shells / unknown CLIs).
  * Optional + inferred from the executable when unset, so existing profiles keep working.
  */
-export type ResumeStrategy = 'assign-id' | 'continue-latest' | 'none';
+export type ResumeStrategy = 'assign-id' | 'continue-latest' | 'none' | 'agy-conversation';
+
+export type AgentKind = 'auto' | ResolvedAgentKind;
 
 export interface CliProfile {
 	id: string;
@@ -44,11 +48,32 @@ export interface CliProfile {
 	supportsResume: boolean;
 	resumeArgs: string[];
 	resumeStrategy?: ResumeStrategy;
+	agentKind?: AgentKind;
+	configDir?: string;
 }
 
 export interface TabLaunchConfig {
 	cliId: string;
 	additionalArgs: string[];
+}
+
+/**
+ * Fixed launch parameters for a tab opened through the public API. Unlike a
+ * restored tab, nothing is inferred: the session id, cwd and start mode are
+ * exactly what the caller asked for (so e.g. Codex never resumes implicitly).
+ */
+export interface ExplicitTabLaunch extends StoredIds {
+	sessionId: string;
+	cwd: string;
+	startMode: StartMode;
+	/** Opened behind the active tab: don't take keyboard focus when the session starts. */
+	background?: boolean;
+}
+
+/** Tab-open request handed from the plugin to the next session view (consumed in onOpen). */
+export interface PendingTabLaunch {
+	config: Partial<TabLaunchConfig>;
+	explicit?: ExplicitTabLaunch;
 }
 
 export interface Session {
@@ -60,16 +85,49 @@ export interface Session {
 	fontSize: number;
 	headerText: string;
 	status: SessionStatus;
+	agentKind: ResolvedAgentKind;
+	capabilities?: import('./agents/hooks').Capabilities;
+	settlement?: import('./TurnSettlement').TurnSettlement;
+	startupScreen?: string;
+	titleState?: AgentActivityState;
+	/** Latest evidence that can supersede a delayed hook, including continuous Claude spinners. */
+	observedAt?: number;
+	lastInputAt?: number;
+	lastSubmissionAt?: number;
+	blockedByHookAt?: number;
+	blockedByQuestionHook?: boolean;
+	/** A rendered question owns blocked until an answer and a changed screen. */
+	questionKeys?: readonly string[] | 'answered';
+	actionNeededCount?: number;
+	pendingPrompt?: number;
+	answeredPermission?: boolean;
+	/** A rendered approval can precede its Notification hook by several seconds. */
+	screenPermission?: 'waiting' | 'confirmed' | 'answered';
+	readiness?: import('./AgentReadiness').Readiness;
 	agentActivity: AgentActivityState;
 	agentActivityChangedAt: Date | null;
+	/** Excludes local input and generated headers, which can also change activity. */
+	agentSignalChangedAtMs?: number;
+	/** When the agent last reported the end of a turn (Stop or rollout completion), even without a state change. */
+	lastTurnEndedAt?: Date | null;
+	conversation?: {
+		id?: string;
+		observedAt?: number;
+		firstStep?: number;
+		onCaptured: (id: string) => void;
+		reply?: Promise<import('./PublicApi').PublicReply | null>;
+	};
+	lastReply?: import('./PublicApi').PublicReply;
+	runtime?: import('./agents/definition').AgentRuntime;
+	transcriptRoot?: string;
+	transcriptPath?: string;
 	exitCode: number | null;
 	createdAt: Date;
 	cliId: string;
 	supportsResume: boolean;
 	/** Working directory the session was spawned in (Phase 1: persisted for cwd restore). */
 	launchCwd: string;
-	/** Tier1 (Codex) captured session id for this live session; persisted for `codex resume <id>`. */
-	codexSessionId?: string;
+	agentSessionId?: string;
 	/**
 	 * Tier1 (Claude) per-tab resume key. Under the assign-id strategy it is
 	 * passed as --session-id, so hook payloads report it back as session_id —
@@ -83,12 +141,24 @@ export interface Session {
 }
 
 export interface ClaudeCodeTabsSettings {
+	shiftEnterNewline: boolean;
+	macLineNavigation: boolean;
 	defaultFontSize: number;
 	terminalFontFamily: string;
 	terminalCustomGlyphs: boolean;
+	/**
+	 * xterm's WebGL renderer shares one GPU glyph atlas across every terminal with
+	 * matching font/theme (xtermjs/xterm.js#6014). Clearing it from one tab (e.g. a
+	 * font-size change) can leave sibling tabs showing garbled or stale glyphs until
+	 * something forces their own full redraw — CJK-heavy sessions hit this often
+	 * since their huge glyph set fills the shared atlas fast. Off falls back to the
+	 * DOM renderer, which doesn't share an atlas this way.
+	 */
+	enableWebglRenderer: boolean;
 	enableOsc52ClipboardSync: boolean;
 	/** Inject OSC 7 cwd reporting into spawned zsh shells so restore tracks the live directory. */
 	enableShellCwdTracking: boolean;
+	installManagedHooks: boolean;
 	enableHookNotifications: boolean;
 	enableHookNotificationSound: boolean;
 	hookEventsFilePath: string;
@@ -128,11 +198,15 @@ export interface AgentNotification {
 export const DEFAULT_TERMINAL_FONT_FAMILY = 'Menlo, Monaco, "Courier New", monospace';
 
 export const DEFAULT_SETTINGS: ClaudeCodeTabsSettings = {
+	shiftEnterNewline: true,
+	macLineNavigation: true,
 	defaultFontSize: 14,
 	terminalFontFamily: DEFAULT_TERMINAL_FONT_FAMILY,
 	terminalCustomGlyphs: true,
+	enableWebglRenderer: true,
 	enableOsc52ClipboardSync: true,
 	enableShellCwdTracking: true,
+	installManagedHooks: true,
 	enableHookNotifications: false,
 	enableHookNotificationSound: false,
 	hookEventsFilePath: '',

@@ -1,5 +1,6 @@
+import { classifyHookEvent } from '../agents/ClaudeHooks';
 import { describe, it, expect } from 'vitest';
-import { classifyHookEvent, parseHookLine, resolveHookSessionId } from '../HookEventMonitor';
+import { parseHookLine, resolveHookSessionId } from '../HookEventMonitor';
 
 describe('classifyHookEvent()', () => {
 	it('classifies "notification" event as needs_input', () => {
@@ -77,6 +78,14 @@ describe('classifyHookEvent()', () => {
 });
 
 describe('parseHookLine()', () => {
+	it('accepts relay epoch milliseconds and ignores absent or invalid times', () => {
+		const parse = (tat_logged_at?: unknown) => parseHookLine(JSON.stringify({ hook: 'Stop', tat_logged_at }));
+		expect(parse(1797791077821)?.loggedAtMs).toBe(1797791077821);
+		for (const value of [undefined, null, '1234', -1, 1.5, Number.MAX_SAFE_INTEGER]) {
+			expect(parse(value)?.loggedAtMs).toBeUndefined();
+		}
+	});
+
 	it('parses a real-shape Notification line with session_id and notification_type', () => {
 		const line = JSON.stringify({
 			session_id: '8376e8e9-eb69-4f04-ab04-fd9d4b8aad48',
@@ -153,6 +162,19 @@ describe('parseHookLine()', () => {
 		expect(event).not.toBeNull();
 		expect(event!.toolName).toBe('AskUserQuestion');
 		expect(event!.agentSessionId).toBe('abc');
+	});
+
+	it('keeps only trimmed question text of at least 12 characters', () => {
+		const event = parseHookLine(JSON.stringify({
+			hook: 'pre-tool-use', tool_name: 'AskUserQuestion',
+			tool_input: { questions: [
+				{ question: '  Pick a mode?  ', header: 'Operation mode',
+					options: [{ label: 'Approve changes', description: 'Update all files' }] },
+				null, { question: 42 }, { question: '  Choose now?  ' },
+				{ question: 'Should we continue?', options: 'invalid' }
+			] }
+		}));
+		expect(event?.questionTexts).toEqual(['Pick a mode?', 'Should we continue?']);
 	});
 
 	it('leaves toolName undefined when tool_name is absent', () => {

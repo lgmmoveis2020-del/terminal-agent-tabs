@@ -3,7 +3,7 @@
  * Handles conversion from old settings shapes (pre-v0.3) to current CliProfile format.
  */
 
-import type { CliProfile, ResumeStrategy } from './types';
+import { DEFAULT_SETTINGS, type CliProfile, type ResumeStrategy } from './types';
 import { normalizeCliId } from './utils';
 
 export interface LegacySettingsShape {
@@ -11,11 +11,15 @@ export interface LegacySettingsShape {
 	cliProfiles?: unknown;
 	defaultCliKind?: string;
 	defaultCliId?: string;
+	shiftEnterNewline?: boolean;
+	macLineNavigation?: boolean;
 	defaultFontSize?: number;
 	terminalFontFamily?: string;
 	terminalCustomGlyphs?: boolean;
+	enableWebglRenderer?: boolean;
 	enableOsc52ClipboardSync?: boolean;
 	enableShellCwdTracking?: boolean;
+	installManagedHooks?: unknown;
 	enableHookNotifications?: boolean;
 	enableHookNotificationSound?: boolean;
 	hookEventsFilePath?: string;
@@ -31,6 +35,11 @@ export interface LegacySettingsShape {
 	terminalThemeName?: string;
 	/** Raw persisted density; legacy 'detailed' is migrated in loadSettings. */
 	sessionListDensity?: string;
+}
+
+export function migrateHookInstallation(loaded: LegacySettingsShape): boolean {
+	return typeof loaded.installManagedHooks === 'boolean'
+		? loaded.installManagedHooks : DEFAULT_SETTINGS.installManagedHooks;
 }
 
 function dedupeProfiles(profiles: CliProfile[]): CliProfile[] {
@@ -73,6 +82,16 @@ function parseResumeStrategy(value: unknown): ResumeStrategy | undefined {
 	return value === 'assign-id' || value === 'continue-latest' || value === 'none' ? value : undefined;
 }
 
+/** Keep only supported profile metadata in both persisted formats. */
+function parseAgentFields(obj: Record<string, unknown>): Pick<CliProfile, 'agentKind' | 'configDir'> {
+	const kind = obj.agentKind;
+	const configDir = typeof obj.configDir === 'string' ? obj.configDir.trim() : '';
+	return {
+		...(kind === 'auto' || kind === 'claude' || kind === 'codex' || kind === 'none' || kind === 'grok' || kind === 'agy' ? { agentKind: kind } : {}),
+		...(configDir ? { configDir } : {})
+	};
+}
+
 function migrateFromArray(raw: unknown[], loaded: LegacySettingsShape): CliProfile[] | null {
 	const normalized = raw
 		.map((entry, index): CliProfile | null => {
@@ -96,7 +115,8 @@ function migrateFromArray(raw: unknown[], loaded: LegacySettingsShape): CliProfi
 				defaultArgs: parseStringArray(obj.defaultArgs),
 				supportsResume: Boolean(obj.supportsResume),
 				resumeArgs: parseStringArray(obj.resumeArgs),
-				...(resumeStrategy ? { resumeStrategy } : {})
+				...(resumeStrategy ? { resumeStrategy } : {}),
+				...parseAgentFields(obj)
 			};
 		})
 		.filter((v): v is CliProfile => !!v);
@@ -150,7 +170,8 @@ function migrateFromObject(raw: Record<string, unknown>, loaded: LegacySettingsS
 			defaultArgs: parseStringArray(profile.defaultArgs),
 			supportsResume: Boolean(profile.supportsResume),
 			resumeArgs: parseStringArray(profile.resumeArgs),
-			...(parseResumeStrategy(profile.resumeStrategy) ? { resumeStrategy: parseResumeStrategy(profile.resumeStrategy) } : {})
+			...(parseResumeStrategy(profile.resumeStrategy) ? { resumeStrategy: parseResumeStrategy(profile.resumeStrategy) } : {}),
+			...parseAgentFields(profile)
 		});
 	}
 	if (converted.length > 0) {

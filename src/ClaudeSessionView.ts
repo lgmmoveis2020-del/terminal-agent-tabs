@@ -1,16 +1,23 @@
-import { ItemView, WorkspaceLeaf, Menu, Modal, App, Notice, ViewStateResult } from 'obsidian';
+import { capturedIds } from './agents/ids';
+import { canRestore, needsAssignedId } from './agents/resume';
+import { ItemView, WorkspaceLeaf, Menu, Modal, App, Notice, Platform, ViewStateResult } from 'obsidian';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { SerializeAddon } from '@xterm/addon-serialize';
 import type ClaudeCodeTabsPlugin from './main';
-import type { StartMode, TabLaunchConfig } from './types';
-import { OscParser, parseTitleActivity } from './OscParser';
+import type { ExplicitTabLaunch, StartMode, TabLaunchConfig } from './types';
+import { OscParser, detectTitle } from './OscParser';
+import { terminalKeyInput } from './TerminalKeys';
 import { isBlockedClearingInput } from './AgentActivity';
 import { buildTerminalTheme, increaseFontSize, decreaseFontSize } from './TerminalTheme';
 import { buildPersistedSessionState, parsePersistedSessionState } from './PersistedSessionState';
 import { stripPrivateModeSequences } from './utils';
+
+// xterm 5.5 common/Platform ignores navigator.platform in a Node-enabled
+// renderer. In that case its Option+Arrow handling uses Ctrl+Arrow bytes.
+const xtermUsesNodePlatform = typeof process !== 'undefined' && 'title' in process;
 
 /** Electron module shape exposed via window.require('electron') in Obsidian desktop */
 interface ElectronModule {
@@ -18,13 +25,6 @@ interface ElectronModule {
 }
 interface ElectronRequireWindow extends Window {
 	require?: (module: 'electron') => ElectronModule;
-}
-
-/** xterm private parser API (not part of public types) */
-interface TerminalWithParser extends Terminal {
-	parser?: {
-		registerOscHandler(id: number, cb: (data: string) => boolean): { dispose(): void };
-	};
 }
 
 /** WorkspaceLeaf private DOM properties not exposed in public types */
@@ -43,6 +43,8 @@ export class ClaudeSessionView extends ItemView {
 	fitAddon: FitAddon | null = null;
 	// Phase 4: scrollback serialization for repaint on restore.
 	private serializeAddon: SerializeAddon | null = null;
+	private webglAddon: WebglAddon | null = null;
+	private webglLoadFailed: boolean = false;
 	private scrollbackDirty: boolean = false;
 	headerText: string = 'Coding Session';
 	private terminalContainer: HTMLElement | null = null;
@@ -63,9 +65,12 @@ export class ClaudeSessionView extends ItemView {
 	// Tier1 resume key (Phase 2): Claude's --session-id. Persisted, reused to --resume on restore.
 	private resumeKey: string | null = null;
 	// Tier1 (Codex): captured codex session id, persisted and reused for `codex resume <id>`.
-	private codexSessionId: string | null = null;
+	private agentId: string | null = null;
+	private conversationId?: string;
 	// Launch config captured from a pending new-tab open (consumed synchronously in onOpen).
 	private pendingLaunchConfigCaptured: Partial<TabLaunchConfig> | null = null;
+	// Public-API launch parameters (fixed id/cwd/start mode); null for every other tab.
+	private explicitLaunch: ExplicitTabLaunch | null = null;
 	private osc52Disposer: { dispose: () => void } | null = null;
 	private unsubscribeSessions: (() => void) | null = null;
 	private activityDotEl: HTMLElement | null = null;
@@ -99,6 +104,22 @@ export class ClaudeSessionView extends ItemView {
 		return 'terminal';
 	}
 
+	/**
+	 * Plain text for the public API: the visible screen, or the last `lines` lines of the
+	 * active buffer (scrollback included). Trailing blank lines are dropped.
+	 */
+	readScreenText(lines?: number): string {
+		if (!this.terminal) return '';
+		if (lines === undefined) return this.getVisibleTerminalText().replace(/\s+$/, '');
+		const buffer = this.terminal.buffer.active;
+		const out: string[] = [];
+		for (let index = 0; index < buffer.length; index++) {
+			out.push(buffer.getLine(index)?.translateToString(true) ?? '');
+		}
+		while (out.length > 0 && out[out.length - 1].trim() === '') out.pop();
+		return out.slice(-lines).join('\n');
+	}
+
 	/** Snapshot the active bottom screen so TUI cursor movement cannot leave stale raw lines. */
 	private getVisibleTerminalText(): string {
 		if (!this.terminal) return '';
@@ -127,17 +148,17 @@ export class ClaudeSessionView extends ItemView {
 		// Phase 3: a live cwd (OSC 7) wins over the launch cwd so restore returns to where the user is.
 		const cwd = this.liveCwd ?? session?.launchCwd ?? this.launchCwd ?? this.restoredCwd ?? null;
 		// The live session's captured codex id (refreshed post-launch) wins over the restored one.
-		const codexSessionId =
-			session?.codexSessionId ??
-			this.plugin.sessionManager.getRetainedCodexSessionId(this.sessionId) ??
-			this.codexSessionId ??
+		const agentId =
+			session?.agentSessionId ??
+			this.plugin.sessionManager.getRetainedSessionId(this.sessionId) ??
+			this.agentId ??
 			undefined;
 		const state: Record<string, unknown> = {
 			...base,
 			initialLaunchConfig: { cliId, additionalArgs }
 		};
 		if (cwd) {
-			Object.assign(state, buildPersistedSessionState({ cliId, additionalArgs }, cwd, this.resumeKey ?? undefined, codexSessionId));
+			Object.assign(state, buildPersistedSessionState({ cliId, additionalArgs }, cwd, this.resumeKey ?? undefined, agentId, this.conversationId));
 		}
 		return state;
 	}
@@ -170,7 +191,9 @@ export class ClaudeSessionView extends ItemView {
 			};
 			this.restoredCwd = persisted.cwd;
 			this.resumeKey = persisted.resumeKey ?? null;
-			this.codexSessionId = persisted.codexSessionId ?? null;
+			const ids = capturedIds(persisted);
+			this.conversationId = ids.conversationId;
+			this.agentId = ids.agentId ?? null;
 		} else {
 			const launchConfig = stateObj?.initialLaunchConfig;
 			if (launchConfig && typeof launchConfig === 'object') {
@@ -237,7 +260,14 @@ export class ClaudeSessionView extends ItemView {
 		// slot the next tab-open would clobber), but defer the actual session start to
 		// onLayoutReady. On restore Obsidian calls onOpen BEFORE setState, so the restored
 		// cwd/cliId are only available after the workspace layout has been restored.
-		this.pendingLaunchConfigCaptured = this.plugin.consumePendingLaunchConfig();
+		const pending = this.plugin.consumePendingLaunch();
+		if (pending?.explicit) {
+			// Adopt the API-assigned id before anything (terminal handlers, subscriptions)
+			// captures this.sessionId; the caller is waiting for exactly this id.
+			this.sessionId = pending.explicit.sessionId;
+			this.explicitLaunch = pending.explicit;
+		}
+		this.pendingLaunchConfigCaptured = pending?.config ?? null;
 		this.tabLaunchConfig = this.resolveTabLaunchConfig();
 
 		const container = this.containerEl.children[1] as HTMLElement;
@@ -249,7 +279,8 @@ export class ClaudeSessionView extends ItemView {
 		this.statusContainer = container.createDiv({ cls: 'claude-session-status is-hidden' });
 
 		this.debugEnabled = this.isDebugEnabled();
-		this.terminal = new Terminal({
+		// Preserve the legacy cancelEvents option for xterm builds that support it.
+		const terminalOptions = {
 			fontFamily: this.plugin.settings.terminalFontFamily,
 			fontSize: this.plugin.settings.defaultFontSize,
 			lineHeight: 1.0,
@@ -262,7 +293,8 @@ export class ClaudeSessionView extends ItemView {
 			cancelEvents: true,
 			macOptionIsMeta: true,
 			theme: buildTerminalTheme(this.plugin.settings.terminalThemeName)
-		});
+		};
+		this.terminal = new Terminal(terminalOptions);
 
 		this.fitAddon = new FitAddon();
 		this.terminal.loadAddon(this.fitAddon);
@@ -287,11 +319,19 @@ export class ClaudeSessionView extends ItemView {
 			if (event.key === 'Escape') {
 				event.stopPropagation();
 			}
-			return true;
+			const data = terminalKeyInput(event, this.plugin.settings, Platform.isMacOS, xtermUsesNodePlatform);
+			if (data === null) return true;
+
+			// Returning false skips xterm's keydown. Cancel the browser's
+			// default too so Enter cannot generate a second input via keypress.
+			event.preventDefault();
+			event.stopPropagation();
+			this.terminal?.input(data, true);
+			return false;
 		});
 
 		this.registerOsc52ClipboardSync();
-		this.loadWebglRenderer();
+		this.applyRendererSetting();
 		this.loadSerializeAddon();
 
 		this.fitAddon.fit();
@@ -299,6 +339,15 @@ export class ClaudeSessionView extends ItemView {
 		this.terminal.onTitleChange((title: string) => {
 			this.updateHeaderText(title);
 		});
+
+		const checkStartup = () => {
+			if (this.isExited) return;
+			const text = this.getVisibleTerminalText();
+			this.plugin.sessionManager.checkStartupScreen(this.sessionId, text);
+			this.plugin.outputMonitor.sample(this.sessionId, text);
+		};
+		this.terminal.onWriteParsed(checkStartup);
+		this.terminal.onResize(checkStartup);
 
 		this.terminal.onData((data: string) => {
 			// Enter or a lone Esc while blocked means the user answered or
@@ -430,6 +479,26 @@ export class ClaudeSessionView extends ItemView {
 		this.launchCwd = this.restoredCwd;
 		this.updateDefaultHeaderFromConfig();
 
+		// Public API: launch exactly as requested. Skips the restore heuristics below, which
+		// would e.g. resume Codex just because a cwd is set.
+		if (this.explicitLaunch) {
+			const launch = this.explicitLaunch;
+			this.launchCwd = launch.cwd;
+			if (launch.startMode === 'continue') {
+				// Non-Claude strategies don't resume by this key, but it still names the
+				// tab's scrollback file and persisted state, as on the 'new' path.
+				this.resumeKey = launch.resumeKey ?? crypto.randomUUID();
+				const ids = capturedIds(launch);
+				this.conversationId = ids.conversationId;
+				this.agentId = ids.agentId ?? null;
+			}
+			this.startSession(launch.startMode, { cwd: launch.cwd });
+			if (this.terminal && !launch.background) {
+				this.terminal.focus();
+			}
+			return;
+		}
+
 		// Tier1 (Phase 2): a restored tab resumes its prior conversation when possible.
 		const isRestore = this.restoredCwd != null || this.resumeKey != null;
 		const startMode: StartMode = isRestore && this.canResumeRestoredSession() ? 'continue' : 'new';
@@ -445,7 +514,7 @@ export class ClaudeSessionView extends ItemView {
 			}
 		}
 
-		this.startSession(startMode, { cwd: this.launchCwd ?? undefined });
+		this.startSession(startMode, { cwd: this.launchCwd ?? undefined, restore: isRestore });
 		// Focus terminal after session starts so user can type immediately
 		if (this.terminal) {
 			this.terminal.focus();
@@ -457,15 +526,8 @@ export class ClaudeSessionView extends ItemView {
 		const config = this.tabLaunchConfig;
 		if (!config) return false;
 		const strategy = this.plugin.sessionManager.getResumeStrategy(config);
-		if (strategy === 'assign-id') {
-			return !!this.resumeKey
-				&& this.plugin.sessionManager.claudeTranscriptExists(this.launchCwd ?? '', this.resumeKey);
-		}
-		if (strategy === 'continue-latest') {
-			// Codex resumes the most recent session scoped to this cwd (best-effort).
-			return !!this.launchCwd;
-		}
-		return false;
+		return canRestore(strategy, this.launchCwd ?? undefined, this.conversationId, () =>
+			!!this.resumeKey && this.plugin.sessionManager.conversationExists(this.launchCwd ?? '', this.resumeKey, config.cliId));
 	}
 
 	async onClose(): Promise<void> {
@@ -501,17 +563,45 @@ export class ClaudeSessionView extends ItemView {
 		await this.plugin.sessionManager.terminateSession(this.sessionId);
 	}
 
+	/**
+	 * Loads or disposes the WebGL addon to match the current setting; safe to call
+	 * repeatedly. Returns whether the renderer actually changed this call — callers
+	 * should skip a subsequent clearTextureAtlas() when it did, since a freshly loaded
+	 * addon may have just acquired an atlas shared with other open tabs (xtermjs/xterm.js#6014),
+	 * and clearing it immediately would corrupt those tabs rather than this one.
+	 */
+	private applyRendererSetting(): boolean {
+		if (!this.terminal) return false;
+		const shouldUseWebgl = this.plugin.settings.enableWebglRenderer;
+		if (shouldUseWebgl === !!this.webglAddon) return false;
+		if (shouldUseWebgl) {
+			// Don't keep retrying in an environment where WebGL2 genuinely isn't
+			// available — xterm's addon manager has no rollback for a failed
+			// activate(), so repeated attempts would accumulate dead registrations.
+			if (this.webglLoadFailed) return false;
+			this.loadWebglRenderer();
+		} else {
+			this.webglAddon?.dispose();
+			this.webglAddon = null;
+			this.webglLoadFailed = false;
+		}
+		return true;
+	}
+
 	private loadWebglRenderer(): void {
 		if (!this.terminal) return;
 		try {
 			const webglAddon = new WebglAddon();
 			webglAddon.onContextLoss(() => {
-				// Fall back to canvas renderer if WebGL context is lost
+				// Fall back to the DOM renderer if the WebGL context is lost
 				webglAddon.dispose();
+				if (this.webglAddon === webglAddon) this.webglAddon = null;
 			});
 			this.terminal.loadAddon(webglAddon);
+			this.webglAddon = webglAddon;
 		} catch (e) {
-			console.debug('[TerminalAgentTabs] WebGL renderer not available, using canvas fallback:', e);
+			this.webglLoadFailed = true;
+			console.debug('[TerminalAgentTabs] WebGL renderer not available, using DOM fallback:', e);
 		}
 	}
 
@@ -588,15 +678,23 @@ export class ClaudeSessionView extends ItemView {
 		}
 	}
 
-	private updateHeaderText(title: string): void {
+	private updateHeaderText(title: string, source: 'observed' | 'default' = 'observed'): void {
 		// Titles reach here from both xterm's onTitleChange and the OscParser
 		// path; peel the activity prefix off in one place so tab/header text
 		// stays clean and the state lands on the session either way.
-		const { state, cleanTitle } = parseTitleActivity(title);
+		const kind = this.plugin.sessionManager.getSession(this.sessionId)?.agentKind;
+		const { state, cleanTitle, clearsBlocked } = detectTitle(title, kind);
+		if (!state && source === 'observed') {
+			const session = this.plugin.sessionManager.getSession(this.sessionId);
+			if (session) session.titleState = undefined;
+		}
 		if (state) {
 			this.plugin.sessionManager.updateSessionActivity(
 				this.sessionId,
-				state === 'working' ? 'osc-working' : 'osc-idle'
+				state === 'working' ? 'osc-working'
+					: state === 'blocked' ? 'osc-blocked'
+						: clearsBlocked ? 'osc-clear-idle' : 'osc-idle',
+				{ source }
 			);
 		}
 		const nextHeaderText = cleanTitle || this.headerText || 'Coding Session';
@@ -649,11 +747,11 @@ export class ClaudeSessionView extends ItemView {
 
 	private updateDefaultHeaderFromConfig(): void {
 		if (!this.tabLaunchConfig) {
-			this.updateHeaderText('Coding Session');
+			this.updateHeaderText('Coding Session', 'default');
 			return;
 		}
 		const cliLabel = this.plugin.sessionManager.getCliDisplayName(this.tabLaunchConfig.cliId);
-		this.updateHeaderText(`${cliLabel} Session`);
+		this.updateHeaderText(`${cliLabel} Session`, 'default');
 	}
 
 	private restartSession(startMode: StartMode = 'new'): void {
@@ -710,6 +808,8 @@ export class ClaudeSessionView extends ItemView {
 	applyTerminalAppearanceSettings(options?: { resetFontSize?: boolean }): void {
 		if (!this.terminal) return;
 
+		const rendererChanged = this.applyRendererSetting();
+
 		const resetFontSize = options?.resetFontSize ?? false;
 		const effectiveFontSize = resetFontSize
 			? this.plugin.settings.defaultFontSize
@@ -722,7 +822,9 @@ export class ClaudeSessionView extends ItemView {
 		this.terminal.options.rescaleOverlappingGlyphs = !this.plugin.settings.terminalCustomGlyphs;
 		this.terminal.options.fontSize = effectiveFontSize;
 		this.terminal.options.theme = buildTerminalTheme(this.plugin.settings.terminalThemeName);
-		this.terminal.clearTextureAtlas();
+		if (!rendererChanged) {
+			this.terminal.clearTextureAtlas();
+		}
 		this.plugin.sessionManager.updateSessionFontSize(this.sessionId, Number(effectiveFontSize));
 
 		if (this.fitAddon) {
@@ -762,7 +864,7 @@ export class ClaudeSessionView extends ItemView {
 		if (!this.terminal) return;
 
 		try {
-			const parser = (this.terminal as TerminalWithParser).parser;
+			const parser = this.terminal?.parser;
 			if (!parser?.registerOscHandler) {
 				return;
 			}
@@ -868,14 +970,14 @@ export class ClaudeSessionView extends ItemView {
 		});
 	}
 
-	private startSession(startMode: StartMode = 'new', options?: { parseOsc?: boolean; showNewSessionOptionOnError?: boolean; cwd?: string }): void {
+	private startSession(startMode: StartMode = 'new', options?: { restore?: boolean; parseOsc?: boolean; showNewSessionOptionOnError?: boolean; cwd?: string }): void {
 		const { parseOsc = true, showNewSessionOptionOnError = false, cwd } = options || {};
 		const launchConfig = this.tabLaunchConfig || this.plugin.sessionManager.getDefaultLaunchConfig();
 		const canResume = this.plugin.sessionManager.isResumeSupportedForConfig(launchConfig);
 		const strategy = this.plugin.sessionManager.getResumeStrategy(launchConfig);
 		let effectiveStartMode: StartMode = startMode === 'continue' && !canResume ? 'new' : startMode;
 		// Tier1 assign-id needs a key to resume by id; without one, start a fresh conversation.
-		if (strategy === 'assign-id' && effectiveStartMode === 'continue' && !this.resumeKey) {
+		if (needsAssignedId(strategy) && effectiveStartMode === 'continue' && !this.resumeKey) {
 			effectiveStartMode = 'new';
 		}
 
@@ -887,11 +989,13 @@ export class ClaudeSessionView extends ItemView {
 		// --session-id (assign-id strategy) and as the scrollback key (all profiles).
 		if (effectiveStartMode === 'new') {
 			this.resumeKey = crypto.randomUUID();
-			// A fresh codex session will be captured post-launch; drop any restored id.
-			this.codexSessionId = null;
+			// Drop restored IDs before capturing a new conversation.
+			this.conversationId = undefined;
+			this.agentId = null;
 		}
 
 		try {
+			this.plugin.outputMonitor.removeSession(this.sessionId);
 			this.plugin.sessionManager.createSession(
 				this.sessionId,
 				(data: string) => {
@@ -909,9 +1013,17 @@ export class ClaudeSessionView extends ItemView {
 						this.terminal.write(data);
 						this.scrollbackDirty = true;
 						// Feed output monitor for pattern detection and last-line tracking
+						const session = this.plugin.sessionManager.getSession(this.sessionId);
 						this.plugin.outputMonitor.feed(this.sessionId, data, {
 							profile: this.plugin.sessionManager.getOutputDetectionProfile(this.sessionId),
+							agentKind: session?.agentKind,
+							hooks: session?.capabilities?.hooks,
 							getVisibleText: () => this.getVisibleTerminalText(),
+							onPrompt: blocked => {
+								const session = this.plugin.sessionManager.getSession(this.sessionId);
+								if (!session || session.startupScreen || session.titleState || session.capabilities?.hooks) return false;
+								this.plugin.sessionManager.updateSessionActivity(this.sessionId, blocked ? 'screen-blocked' : 'screen-unblocked');
+							},
 						});
 						const lastLine = this.plugin.outputMonitor.getLastLine(this.sessionId);
 						if (lastLine) {
@@ -922,13 +1034,20 @@ export class ClaudeSessionView extends ItemView {
 				(exitCode: number) => {
 					this.handleProcessExit(exitCode);
 				},
-				effectiveStartMode,
+				options?.restore && effectiveStartMode === 'continue' ? 'restore' : effectiveStartMode,
 				launchConfig,
 				cwd,
 				this.resumeKey ?? undefined,
-				this.codexSessionId ?? undefined,
-				(capturedCodexSessionId: string) => {
-					this.codexSessionId = capturedCodexSessionId;
+				this.agentId ?? undefined,
+				(capturedId: string) => {
+					this.agentId = capturedId;
+				},
+				{
+					id: this.conversationId,
+					onCaptured: id => {
+						this.conversationId = id;
+						this.app.workspace.requestSaveLayout();
+					}
 				}
 			);
 

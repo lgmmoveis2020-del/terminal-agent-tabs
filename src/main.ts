@@ -1,10 +1,13 @@
+import { readIds } from './agents/ids';
 import { Plugin, WorkspaceLeaf, Notice, FuzzySuggestModal, App, Editor, FileSystemAdapter } from 'obsidian';
+import * as fs from 'fs';
 import * as path from 'path';
 import { ClaudeSessionView, VIEW_TYPE_CLAUDE_SESSION } from './ClaudeSessionView';
 import {
 	SessionManager,
 	SPECIAL_CLI_ID_DEFAULT_SHELL
 } from './SessionManager';
+import { resolveAgentKind } from './AgentProfile';
 import { NotificationStore } from './NotificationStore';
 import { OutputMonitor } from './OutputMonitor';
 import { HookEventMonitor, resolveHookSessionId } from './HookEventMonitor';
@@ -17,12 +20,23 @@ import {
 	DEFAULT_SETTINGS,
 	DEFAULT_TERMINAL_FONT_FAMILY,
 	type CliProfile,
+	type PendingTabLaunch,
+	type Session,
 	type SessionListDensity,
 	type TabLaunchConfig,
 } from './types';
-import { hookActivityEvent, preToolUseActivityEvent } from './AgentActivity';
-import { migrateCliProfiles, type LegacySettingsShape } from './SettingsMigration';
+import { migrateCliProfiles, migrateHookInstallation, type LegacySettingsShape } from './SettingsMigration';
 import { trimLogFileIfOversized } from './HookLogMaintenance';
+import {
+	createPublicApi,
+	type CreateSessionContext,
+	type ResolvedCreateSession,
+	type TerminalAgentTabsApi
+} from './PublicApi';
+import { registerCliCommands, type CliRegistrar } from './CliCommands';
+
+/** How long api.createSession() waits for the new tab's session to register. */
+const API_SESSION_START_TIMEOUT_MS = 10000;
 
 /** Electron shell/beep API exposed via window.require('electron') in Obsidian desktop */
 interface ElectronShellModule {
@@ -52,18 +66,62 @@ export default class ClaudeCodeTabsPlugin extends Plugin {
 	sessionManager: SessionManager;
 	notificationStore: NotificationStore;
 	outputMonitor: OutputMonitor;
+	/** Public, versioned entry point for external callers (see README "Public API"). */
+	api: TerminalAgentTabsApi;
 	private hookEventMonitor: HookEventMonitor;
 	private dockBadge: DockBadge;
-	private pendingLaunchConfig: Partial<TabLaunchConfig> | null = null;
+	private pendingLaunch: PendingTabLaunch | null = null;
+	// Serializes API-driven tab opens: the pending-launch slot is consumed by the next
+	// view's onOpen, so back-to-back opens must not overwrite each other's slot.
+	private tabOpenQueue: Promise<void> = Promise.resolve();
+	// Who opened each API session (createSession's openedBy). In memory only.
+	private sessionOpeners = new Map<string, string>();
 
 	async onload() {
 		await this.loadSettings();
 
 		this.sessionManager = new SessionManager(this);
+		this.api = createPublicApi({
+			getSessions: () => this.sessionManager.getAllSessions(),
+			getCreateSessionContext: () => this.getCreateSessionContext(),
+			openSession: (request) => this.openApiSession(request),
+			getSession: (sessionId) => this.sessionManager.getSession(sessionId),
+			writeToSession: (sessionId, text) => this.sessionManager.writeToSession(sessionId, text),
+			markUserInput: (sessionId) => this.sessionManager.updateSessionActivity(sessionId, 'user-input'),
+			getOpenedBy: (sessionId) => this.sessionOpeners.get(sessionId) ?? null,
+			getLastReply: (sessionId) => this.sessionManager.getLastReply(sessionId),
+			readScreen: (sessionId, lines) => {
+				const view = this.findSessionView(sessionId);
+				return view ? view.readScreenText(lines) : null;
+			},
+			closeSession: (sessionId) => this.closeSessionTab(sessionId),
+			delay: (ms) => new Promise<void>((resolve) => window.setTimeout(resolve, ms))
+		});
+		// `obsidian terminal-agent-tabs:<action>` commands. registerCliHandler exists only on
+		// Obsidian 1.12.2+ (minAppVersion is lower), so look it up instead of assuming it.
+		const cliHost = this as unknown as { registerCliHandler?: CliRegistrar };
+		registerCliCommands(
+			typeof cliHost.registerCliHandler === 'function'
+				? (command, description, flags, handler) => cliHost.registerCliHandler?.(command, description, flags, handler)
+				: undefined,
+			{
+				api: this.api,
+				settlement: (id) => this.sessionManager.getSession(id)?.settlement,
+				agentSignalChangedAt: (id) => this.sessionManager.getSession(id)?.agentSignalChangedAtMs,
+				actionNeededCount: (id) => this.sessionManager.getSession(id)?.actionNeededCount ?? 0,
+				capabilities: (id) => this.sessionManager.getSession(id)?.capabilities,
+				replySource: (id) => this.sessionManager.getReplyMode(id),
+				now: () => Date.now(),
+				sleep: (ms) => new Promise<void>((resolve) => window.setTimeout(resolve, ms))
+			}
+		);
 		ensureEmbeddedResources(this.sessionManager.getPluginDir());
 		// Phase 4: drop scrollback files from tabs closed long ago (recent ones survive for restore).
 		this.sessionManager.pruneScrollback(14 * 24 * 60 * 60 * 1000);
-		this.notificationStore = new NotificationStore();
+		this.notificationStore = new NotificationStore(id => {
+			const session = this.sessionManager.getSession(id);
+			if (session) session.actionNeededCount = (session.actionNeededCount ?? 0) + 1;
+		});
 		this.outputMonitor = new OutputMonitor();
 		this.dockBadge = new DockBadge();
 
@@ -92,12 +150,8 @@ export default class ClaudeCodeTabsPlugin extends Plugin {
 
 		// Auto-generate notifications from terminal output patterns
 		this.outputMonitor.onEvent((sessionId, event) => {
-			if (event.kind === 'activity_update') {
-				this.sessionManager.updateSessionActivity(sessionId, 'screen-unblocked');
-			} else if (event.kind === 'action_needed') {
-				if (event.agentActivity === 'blocked') {
-					this.sessionManager.updateSessionActivity(sessionId, 'screen-blocked');
-				}
+			if (!this.sessionManager.acceptOutput(sessionId, event, () => { void this.hookEventMonitor.poll(); })) return false;
+			if (event.kind === 'action_needed') {
 				this.notificationStore.addNotification(
 					sessionId, 'action_needed', 'Action Needed', event.message, 'terminal'
 				);
@@ -291,13 +345,20 @@ export default class ClaudeCodeTabsPlugin extends Plugin {
 		}
 
 		this.settings = {
+			shiftEnterNewline: loaded.shiftEnterNewline ?? DEFAULT_SETTINGS.shiftEnterNewline,
+			macLineNavigation: loaded.macLineNavigation ?? DEFAULT_SETTINGS.macLineNavigation,
 			defaultFontSize: loaded.defaultFontSize ?? DEFAULT_SETTINGS.defaultFontSize,
 			terminalFontFamily: sanitizeTerminalFontFamily(loaded.terminalFontFamily),
 			terminalCustomGlyphs: sanitizeTerminalCustomGlyphs(loaded.terminalCustomGlyphs),
+			enableWebglRenderer:
+				typeof loaded.enableWebglRenderer === 'boolean'
+					? loaded.enableWebglRenderer
+					: DEFAULT_SETTINGS.enableWebglRenderer,
 			enableOsc52ClipboardSync:
 				loaded.enableOsc52ClipboardSync ?? DEFAULT_SETTINGS.enableOsc52ClipboardSync,
 			enableShellCwdTracking:
 				loaded.enableShellCwdTracking ?? DEFAULT_SETTINGS.enableShellCwdTracking,
+			installManagedHooks: migrateHookInstallation(loaded),
 			enableHookNotifications:
 				loaded.enableHookNotifications ?? DEFAULT_SETTINGS.enableHookNotifications,
 			enableHookNotificationSound:
@@ -370,38 +431,11 @@ export default class ClaudeCodeTabsPlugin extends Plugin {
 	}
 
 	private handleHookEvent(event: import('./HookEventMonitor').HookEvent): void {
-		// AskUserQuestion shows its picker without firing any Notification
-		// hook, so its PreToolUse line is the only "waiting on the user"
-		// signal. Flip the activity dot only — like every agent_event it
-		// stays silent (no notification, no sound).
-		const preToolUseEvent = preToolUseActivityEvent(event.toolName);
-		if (preToolUseEvent) {
-			const target = this.resolveHookTargetSessionId(event);
-			if (target) {
-				this.sessionManager.updateSessionActivity(target, preToolUseEvent);
-			}
-		}
-
-		// Skip agent_event notifications (e.g. pre-tool-use) as they are
-		// high-frequency informational events that don't require user attention.
-		if (event.notificationType === 'agent_event') {
-			return;
-		}
-
 		const targetSessionId = this.resolveHookTargetSessionId(event);
+		this.sessionManager.applyHook(targetSessionId, event, () => this.notifyHook(targetSessionId, event));
+	}
 
-		// Drive the agent activity state from the hook stream. The heuristic
-		// fallback can still mis-attribute the event when several sessions
-		// run at once; that is self-repairing: if 'blocked' lands on a
-		// session that is actually mid-turn, its next braille spinner title
-		// flips it straight back to 'working'.
-		if (targetSessionId) {
-			const activityEvent = hookActivityEvent(event.notificationType, event.rawNotificationType);
-			if (activityEvent) {
-				this.sessionManager.updateSessionActivity(targetSessionId, activityEvent);
-			}
-		}
-
+	private notifyHook(targetSessionId: string, event: import('./HookEventMonitor').HookEvent): void {
 		this.notificationStore.addNotification(
 			targetSessionId,
 			event.notificationType,
@@ -427,6 +461,14 @@ export default class ClaudeCodeTabsPlugin extends Plugin {
 		});
 	}
 
+	notifyTerminal(id: string, type: 'action_needed' | 'task_complete', message: string): void {
+		const complete = type === 'task_complete';
+		const title = complete ? 'Task complete' : 'Action needed';
+		this.notificationStore.addNotification(id, type, title, message, 'terminal');
+		if (this.settings.enableHookNotifications) new Notice('[' + title + '] ' + message, complete ? 5000 : 10000);
+		this.playHookNotificationSound(complete ? 'complete' : 'action');
+	}
+
 	private playHookNotificationSound(kind: 'action' | 'complete' | 'event'): void {
 		if (!this.settings.enableHookNotificationSound) return;
 
@@ -437,7 +479,7 @@ export default class ClaudeCodeTabsPlugin extends Plugin {
 				if (kind === 'action') {
 					window.setTimeout(() => {
 						try {
-							electron.shell.beep();
+							electron.shell?.beep();
 						} catch {
 							// ignore
 						}
@@ -490,7 +532,7 @@ export default class ClaudeCodeTabsPlugin extends Plugin {
 
 	private async splitSession(direction: 'horizontal' | 'vertical'): Promise<void> {
 		const launchConfig: Partial<TabLaunchConfig> = { cliId: this.settings.defaultCliId };
-		this.pendingLaunchConfig = launchConfig;
+		this.pendingLaunch = { config: launchConfig };
 		const leaf = this.app.workspace.getLeaf('split', direction);
 		await leaf.setViewState({
 			type: VIEW_TYPE_CLAUDE_SESSION,
@@ -501,7 +543,7 @@ export default class ClaudeCodeTabsPlugin extends Plugin {
 	}
 
 	async openNewSession(initialLaunchConfig?: Partial<TabLaunchConfig>) {
-		this.pendingLaunchConfig = initialLaunchConfig ?? null;
+		this.pendingLaunch = initialLaunchConfig ? { config: initialLaunchConfig } : null;
 		const leaf = this.app.workspace.getLeaf('tab');
 		await leaf.setViewState({
 			type: VIEW_TYPE_CLAUDE_SESSION,
@@ -511,10 +553,152 @@ export default class ClaudeCodeTabsPlugin extends Plugin {
 		void this.app.workspace.revealLeaf(leaf);
 	}
 
-	consumePendingLaunchConfig(): Partial<TabLaunchConfig> | null {
-		const pending = this.pendingLaunchConfig;
-		this.pendingLaunchConfig = null;
+	consumePendingLaunch(): PendingTabLaunch | null {
+		const pending = this.pendingLaunch;
+		this.pendingLaunch = null;
 		return pending;
+	}
+
+	private getCreateSessionContext(): CreateSessionContext {
+		const manager = this.sessionManager;
+		return {
+			defaultCliId: manager.getDefaultLaunchConfig().cliId,
+			defaultCwd: manager.getVaultPath(),
+			profiles: manager.getCliProfiles().map((profile) => {
+				const config: TabLaunchConfig = { cliId: profile.id, additionalArgs: [] };
+				return {
+					id: profile.id,
+					name: profile.displayName,
+					agentKind: resolveAgentKind(profile),
+					resumeStrategy: manager.getResumeStrategy(config),
+					supportsResume: manager.isResumeSupportedForConfig(config)
+				};
+			}),
+			isAbsolutePath: (p) => path.isAbsolute(p),
+			directoryExists: (p) => {
+				try {
+					return fs.statSync(p).isDirectory();
+				} catch {
+					return false;
+				}
+			},
+			conversationExists: (cwd, id, cliId) => manager.conversationExists(cwd, id, cliId)
+		};
+	}
+
+	private findSessionView(sessionId: string): ClaudeSessionView | null {
+		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_CLAUDE_SESSION)) {
+			if (leaf.view instanceof ClaudeSessionView && leaf.view.sessionId === sessionId) {
+				return leaf.view;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Close a session's tab for the API without moving the user: detaching a leaf can
+	 * activate a neighbor (which may also wake a restored tab that hadn't started), so
+	 * put the previously active leaf back when the closed tab wasn't the active one.
+	 */
+	private closeSessionTab(sessionId: string): boolean {
+		const view = this.findSessionView(sessionId);
+		if (!view) return false;
+		const workspace = this.app.workspace;
+		const target = view.leaf;
+		const previous = workspace.getMostRecentLeaf();
+		target.detach();
+		if (previous && previous !== target && workspace.getMostRecentLeaf() !== previous) {
+			workspace.setActiveLeaf(previous, { focus: false });
+		}
+		this.sessionOpeners.delete(sessionId);
+		return true;
+	}
+
+	/**
+	 * Create a tab leaf for an API open. Foreground: a new tab like the "New session tab"
+	 * command. Background: a tab appended to the most recent tab group, with the previously
+	 * active leaf re-activated in the same tick so the user's view and focus don't move.
+	 */
+	private createApiLeaf(background: boolean): WorkspaceLeaf {
+		const workspace = this.app.workspace;
+		if (!background) return workspace.getLeaf('tab');
+		const anchor = workspace.getMostRecentLeaf();
+		const parent = anchor?.parent;
+		if (!anchor || !parent) return workspace.getLeaf('tab');
+		// `children` is not in the public typings, but every tab group has it; append at the end.
+		const siblings = (parent as unknown as { children?: unknown[] }).children;
+		const leaf = workspace.createLeafInParent(parent, siblings ? siblings.length : 0);
+		workspace.setActiveLeaf(anchor, { focus: true });
+		return leaf;
+	}
+
+	/**
+	 * Open a session tab with exactly the validated request's parameters and resolve
+	 * once its session is registered. The session id is assigned here (and handed to the
+	 * view through the pending slot) so we know what to wait for.
+	 */
+	private openApiSession(request: ResolvedCreateSession): Promise<Session> {
+		const sessionId = crypto.randomUUID();
+		const config: TabLaunchConfig = { cliId: request.cliId, additionalArgs: request.additionalArgs };
+		const pending: PendingTabLaunch = {
+			config,
+			explicit: {
+				sessionId,
+				cwd: request.cwd,
+				startMode: request.startMode === 'resume' ? 'continue' : 'new',
+				resumeKey: request.resumeKey,
+				...readIds(request),
+				background: request.background
+			}
+		};
+		if (request.openedBy) this.sessionOpeners.set(sessionId, request.openedBy);
+
+		const open = async (): Promise<void> => {
+			this.pendingLaunch = pending;
+			try {
+				const leaf = this.createApiLeaf(request.background);
+				await leaf.setViewState({
+					type: VIEW_TYPE_CLAUDE_SESSION,
+					state: { initialLaunchConfig: config },
+					active: !request.background
+				});
+				if (!request.background) void this.app.workspace.revealLeaf(leaf);
+			} finally {
+				// If no view consumed the slot, don't let the next user-opened tab inherit it.
+				if (this.pendingLaunch === pending) this.pendingLaunch = null;
+			}
+		};
+		const run = this.tabOpenQueue.then(open);
+		this.tabOpenQueue = run.catch(() => undefined);
+
+		return new Promise<Session>((resolve, reject) => {
+			const startedAt = Date.now();
+			let settled = false;
+			const settle = (finish: () => void): void => {
+				if (settled) return;
+				settled = true;
+				window.clearInterval(poll);
+				unsubscribe();
+				if (!this.sessionManager.getSession(sessionId)) this.sessionOpeners.delete(sessionId);
+				finish();
+			};
+			const check = (): void => {
+				const session = this.sessionManager.getSession(sessionId);
+				if (session) {
+					settle(() => resolve(session));
+				} else if (Date.now() - startedAt > API_SESSION_START_TIMEOUT_MS) {
+					settle(() => reject(new Error(`createSession: session ${sessionId} did not start within ${API_SESSION_START_TIMEOUT_MS} ms`)));
+				}
+			};
+			// onChange fires synchronously when a spawned session is registered, so a process
+			// that exits (and is dropped) right away is still caught. The poll covers spawn
+			// failures, which register an 'error' session without emitting a change.
+			const unsubscribe = this.sessionManager.onChange(check);
+			const poll = window.setInterval(check, 50);
+			run.catch((error: unknown) => {
+				settle(() => reject(error instanceof Error ? error : new Error(String(error))));
+			});
+		});
 	}
 
 	applyTerminalAppearanceToOpenSessions(options?: { resetFontSize?: boolean }): void {
@@ -627,10 +811,11 @@ export default class ClaudeCodeTabsPlugin extends Plugin {
 		}
 
 		if (this.settings.wrapSelectionInCodeBlock) {
-			text = '```\n' + text + '\n```';
+			text = '```\n' + text + '\n```\n';
 		}
 
 		this.sessionManager.writeToSession(session.sessionId, text);
+		this.focusActiveSession();
 	}
 }
 

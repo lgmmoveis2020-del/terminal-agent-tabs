@@ -7,19 +7,30 @@
  * not leave stale prompt text behind.
  */
 
+import { schedule } from './Timer';
+import { definition } from './agents';
+import { matchRule, regions } from './agents/rules';
+
 export type OutputEvent =
-	| { kind: 'action_needed'; message: string; agentActivity?: 'blocked' }
+	| { kind: 'screen'; screen: 'idle' | 'working' | 'interrupted' }
+	| { kind: 'action_needed'; message: string; agentActivity?: 'blocked'; permission?: boolean; questionKeys?: readonly string[] }
 	| { kind: 'activity_update'; agentActivity: 'unblocked' }
 	| { kind: 'task_complete'; message: string }
 	| { kind: 'status_update'; message: string };
 
-export type OutputEventCallback = (sessionId: string, event: OutputEvent) => void;
+/** Return false to retry a guarded event on the next sample. */
+export type OutputEventCallback = (sessionId: string, event: OutputEvent) => boolean | void;
 
 /** CLI-specific visible-screen rules. Unknown CLIs keep the legacy text checks only. */
-export type OutputDetectionProfile = 'codex' | 'generic';
+export type OutputDetectionProfile = import('./AgentProfile').ResolvedAgentKind | 'generic';
 
 export interface OutputFeedContext {
+	/** Actual tab kind, even when notifications use a fallback profile. */
+	agentKind?: import('./AgentProfile').ResolvedAgentKind;
 	profile: OutputDetectionProfile;
+	hooks?: boolean;
+	/** Report prompt transitions separately from debounced notifications. */
+	onPrompt?: (blocked: boolean) => boolean | void;
 	/** Read the current active xterm screen after output has settled. */
 	getVisibleText?: () => string;
 }
@@ -36,193 +47,27 @@ function stripAnsi(text: string): string {
 	/* eslint-enable no-control-regex -- end of ANSI stripping block */
 }
 
-/**
- * Patterns that indicate the CLI is waiting for user input.
- * Each pattern is tested against the last N lines of visible output.
- */
-const ACTION_NEEDED_PATTERNS: RegExp[] = [
-	// Claude Code permission prompts
-	/needs? your permission/i,
-	/allow\s+.*\?/i,
-	/do you want to/i,
-	/waiting for your input/i,
-	/waiting for input/i,
-	// Generic human-in-the-loop indicators
-	/\[y\/n\]/i,
-	/\(yes\/no\)/i,
-	/press enter to continue/i,
-	/approve|reject|deny/i,
-];
-
-const TASK_COMPLETE_PATTERNS: RegExp[] = [
-	/task completed?/i,
-	/all done/i,
-	/session completed?/i,
-];
-
-interface DetectionInput {
-	/** Rendered active screen, falling back to recent output in unit/headless use. */
-	lines: string[];
-	flatText: string;
-	recentLines: string[];
-	recentText: string;
-}
-
-interface DetectionRule {
-	id: string;
-	priority: number;
-	profiles?: OutputDetectionProfile[];
-	/** A skip rule suppresses lower-priority, broad legacy matches. */
-	skip?: boolean;
-	matches: (input: DetectionInput) => boolean;
-	event?: (input: DetectionInput) => OutputEvent;
-}
-
-const CODEX_APPROVAL_TITLES: RegExp[] = [
-	/Would you like to run the following command\?/i,
-	/Would you like to make the following edits\?/i,
-	/Would you like to grant these permissions\?/i,
-	/Do you want to approve network access to ".+?"\?/i,
-	/needs your approval\./i,
-];
-
-function findLine(input: DetectionInput, patterns: RegExp[]): string | undefined {
-	return input.lines.find((line) => patterns.some((pattern) => pattern.test(line.trim())));
-}
-
-function hasLine(input: DetectionInput, pattern: RegExp): boolean {
-	return input.lines.some((line) => pattern.test(line));
-}
-
-function findText(input: DetectionInput, patterns: RegExp[]): string | undefined {
-	for (const pattern of patterns) {
-		const match = input.flatText.match(pattern);
-		if (match) return match[0];
-	}
-	return undefined;
-}
-
-function hasText(input: DetectionInput, pattern: RegExp): boolean {
-	return pattern.test(input.flatText);
-}
-
-/**
- * Codex 0.145.0 approval/question layouts, verified against the upstream TUI
- * snapshots. Each rule requires the title/section marker AND the exact footer
- * (plus a selected option for approval modals), so transcript prose containing
- * a word such as "approve" cannot turn a tab red.
- */
-const DETECTION_RULES: DetectionRule[] = [
-	{
-		id: 'codex-approval',
-		priority: 1200,
-		profiles: ['codex'],
-		matches: (input) =>
-			findText(input, CODEX_APPROVAL_TITLES) !== undefined
-			&& hasLine(input, /^\s*[›>]\s*\d+\.\s+\S/)
-			&& hasText(input, /\bPress enter to confirm or esc to cancel\b/i),
-		event: (input) => ({
-			kind: 'action_needed',
-			message: findText(input, CODEX_APPROVAL_TITLES) ?? 'Codex is waiting for approval.',
-			agentActivity: 'blocked',
-		}),
-	},
-	{
-		id: 'codex-request-user-input',
-		priority: 1190,
-		profiles: ['codex'],
-		matches: (input) =>
-			hasLine(input, /^\s*Question \d+\/\d+(?: \(\d+ unanswered\))?\s*$/i)
-			&& hasText(input, /\benter to submit answer\b/i)
-			&& hasText(input, /\besc to interrupt\b/i),
-		event: (input) => ({
-			kind: 'action_needed',
-			message: findLine(input, [/^Question \d+\/\d+/i]) ?? 'Codex is waiting for input.',
-			agentActivity: 'blocked',
-		}),
-	},
-	{
-		id: 'codex-mcp-elicitation',
-		priority: 1180,
-		profiles: ['codex'],
-		matches: (input) =>
-			hasLine(input, /^\s*Field \d+\/\d+\s*$/i)
-			&& hasText(input, /\benter to submit\b/i)
-			&& hasText(input, /\besc to cancel\b/i),
-		event: (input) => ({
-			kind: 'action_needed',
-			message: findLine(input, [/^Field \d+\/\d+/i]) ?? 'Codex is waiting for input.',
-			agentActivity: 'blocked',
-		}),
-	},
-	{
-		id: 'codex-plan-implementation',
-		priority: 1170,
-		profiles: ['codex'],
-		matches: (input) =>
-			hasLine(input, /^\s*Implement this plan\?\s*$/i)
-			&& hasLine(input, /^\s*[›>]\s*\d+\.\s+\S/)
-			&& hasText(input, /\bPress enter to confirm or esc to go back\b/i),
-		event: () => ({
-			kind: 'action_needed',
-			message: 'Implement this plan?',
-			agentActivity: 'blocked',
-		}),
-	},
-	{
-		// Menus opened by the user can contain words such as "approval". Their
-		// selection footer is not evidence that an agent turn needs attention.
-		id: 'codex-user-menu',
-		priority: 1000,
-		profiles: ['codex'],
-		skip: true,
-		matches: (input) =>
-			hasText(input, /\benter to select\b/i)
-			|| hasText(input, /\besc to close\b/i),
-	},
-	...ACTION_NEEDED_PATTERNS.map((pattern, index): DetectionRule => ({
-		id: `legacy-action-${index}`,
-		priority: 500 - index,
-		profiles: ['generic'],
-		matches: (input) => pattern.test(input.recentText),
-		event: (input) => ({
-			kind: 'action_needed',
-			message: input.recentLines[input.recentLines.length - 1] ?? '',
-		}),
-	})),
-	...TASK_COMPLETE_PATTERNS.map((pattern, index): DetectionRule => ({
-		id: `legacy-complete-${index}`,
-		priority: 300 - index,
-		matches: (input) => pattern.test(input.recentText),
-		event: (input) => ({
-			kind: 'task_complete',
-			message: input.recentLines[input.recentLines.length - 1] ?? '',
-		}),
-	})),
-];
-DETECTION_RULES.sort((a, b) => b.priority - a.priority);
-
-const CODEX_BLOCKED_RULE_IDS = new Set([
-	'codex-approval',
-	'codex-request-user-input',
-	'codex-mcp-elicitation',
-	'codex-plan-implementation',
-]);
-
 export class OutputMonitor {
 	private sessionBuffers: Map<string, {
 		lastLine: string;
 		lastLines: string[];
-		lastEventTime: number;
+		hooks: boolean;
+		blocked: boolean | 'question';
+		sampledPrompt?: boolean;
+		idleComposer?: RegExp;
+		agentKind?: OutputFeedContext['agentKind'];
+		permission?: { screen: string; answered: boolean };
+		onPrompt?: OutputFeedContext['onPrompt'];
+		sampleTimer: (() => void) | null;
 		lastNotifiedPattern: string;
-		idleTimer: ReturnType<typeof setTimeout> | null;
+		idleTimer: (() => void) | null;
 		profile: OutputDetectionProfile;
 		getVisibleText?: () => string;
 	}> = new Map();
 
+	private readonly questions = new Map<string, string[]>();
 	private listeners: Set<OutputEventCallback> = new Set();
 	private maxLastLines = 5;
-	private idleThresholdMs = 3000;
 
 	onEvent(callback: OutputEventCallback): () => void {
 		this.listeners.add(callback);
@@ -236,7 +81,9 @@ export class OutputMonitor {
 			buf = {
 				lastLine: '',
 				lastLines: [],
-				lastEventTime: Date.now(),
+				hooks: context?.hooks ?? true,
+				blocked: false,
+				sampleTimer: null,
 				lastNotifiedPattern: '',
 				idleTimer: null,
 				profile: context?.profile ?? 'generic',
@@ -246,10 +93,16 @@ export class OutputMonitor {
 		}
 		if (context) {
 			buf.profile = context.profile;
+			buf.agentKind = context.agentKind;
+			buf.idleComposer = definition(context.agentKind ?? context.profile).idleComposer;
+			buf.onPrompt = context.onPrompt;
+			buf.hooks = context.hooks ?? true;
 			buf.getVisibleText = context.getVisibleText;
 		}
 
-		buf.lastEventTime = Date.now();
+		// Codex rewrites its title about every second while a prompt is open (measured on codex-cli 0.172.0–0.179.0).
+		// eslint-disable-next-line no-control-regex -- Match complete OSC sequences with BEL or ST terminators only.
+		if (rawData.length > 0 && rawData.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '') === '') return;
 
 		// Strip ANSI and extract lines
 		const clean = stripAnsi(rawData);
@@ -268,11 +121,33 @@ export class OutputMonitor {
 			return;
 		}
 
-		// Reset idle timer - check patterns after output settles
-		if (buf.idleTimer) clearTimeout(buf.idleTimer);
-		buf.idleTimer = setTimeout(() => {
-			this.checkPatterns(sessionId);
-		}, this.idleThresholdMs);
+		this.sample(sessionId);
+		const delay = definition(buf.profile).screenDelayMs;
+		if (!delay) return;
+		buf.idleTimer?.();
+		buf.idleTimer = schedule(() => {
+			buf.idleTimer = null;
+			this.checkPatterns(sessionId, true);
+		}, delay);
+	}
+
+	/** Throttle with a trailing sample of the parsed screen, even during streaming. */
+	sample(sessionId: string, rendered?: string): void {
+		const buf = this.sessionBuffers.get(sessionId);
+		if (!buf) return;
+		// Typing can replace the empty composer before the trailing sample.
+		if (rendered !== undefined && buf.hooks && buf.idleComposer?.test(regions(rendered).lines)) {
+			this.emit(sessionId, { kind: 'screen', screen: 'idle' });
+		}
+		// Preserve even a single parsed working frame between trailing samples.
+		if (rendered !== undefined && !buf.hooks && !definition(buf.profile).screenDelayMs) {
+			this.checkPatterns(sessionId, false, rendered);
+		}
+		if (buf.sampleTimer) return;
+		buf.sampleTimer = schedule(() => {
+			buf.sampleTimer = null;
+			this.checkPatterns(sessionId, false);
+		}, 250);
 	}
 
 	/** Get the last meaningful output line for a session. */
@@ -280,77 +155,153 @@ export class OutputMonitor {
 		return this.sessionBuffers.get(sessionId)?.lastLine || '';
 	}
 
-	/** Clean up when a session is destroyed. */
-	removeSession(sessionId: string): void {
-		const buf = this.sessionBuffers.get(sessionId);
-		if (buf?.idleTimer) clearTimeout(buf.idleTimer);
-		this.sessionBuffers.delete(sessionId);
+	/** The hook can arrive before the first terminal output or after the dialog was drawn. */
+	rememberQuestions(sessionId: string, texts: string[]): void {
+		const previous = this.questions.get(sessionId) ?? [];
+		this.questions.set(sessionId, previous.concat(texts).slice(-8));
 	}
 
-	private checkPatterns(sessionId: string): void {
+	/** Discard buffered option lines before the next delayed action sample. */
+	retireQuestion(sessionId: string): void {
 		const buf = this.sessionBuffers.get(sessionId);
 		if (!buf) return;
+		buf.lastLines = [];
+	}
 
-		let visibleText = '';
-		try {
-			visibleText = buf.getVisibleText?.() ?? '';
-		} catch {
-			// A view can disappear between scheduling and the settled-output check.
-		}
-		const visibleLines = visibleText.split(/\r?\n/)
-			.filter((line) => line.trim().length > 0);
-		const lines = visibleLines.length > 0 ? visibleLines : buf.lastLines;
-		if (lines.length === 0) return;
-		const input: DetectionInput = {
-			lines,
-			flatText: lines.map((line) => line.trim()).join(' '),
-			recentLines: buf.lastLines,
-			recentText: buf.lastLines.join('\n'),
-		};
-		const matchedRule = DETECTION_RULES.find((rule) =>
-			(!rule.profiles || rule.profiles.includes(buf.profile)) && rule.matches(input)
-		);
+	/** Allow the next command to use the same approval wording, even if the
+	 * two dialogs replace each other between samples. Ignore the old frame. */
+	answerPermission(sessionId: string): void {
+		const buf = this.sessionBuffers.get(sessionId);
+		if (!buf?.permission) return;
+		buf.permission.answered = true;
+		buf.lastLines = [];
+	}
 
-		if (matchedRule?.skip) {
-			if (CODEX_BLOCKED_RULE_IDS.has(buf.lastNotifiedPattern)) {
-				this.emit(sessionId, { kind: 'activity_update', agentActivity: 'unblocked' });
-			}
-			buf.lastNotifiedPattern = '';
-			return;
+	/** A second approval can replace the first between two samples. */
+	answerPrompt(sessionId: string, data: string): void {
+		const buf = this.sessionBuffers.get(sessionId);
+		// Selecting or editing an answer can leave the same dialog visible.
+		if (!buf || buf.blocked === 'question' || (!buf.blocked && !buf.sampledPrompt)) return;
+		if (data !== '\r' && data !== '\x1b' && data !== '\x03') {
+			if (!/^\d$/.test(data)) return;
+			// A prior menu can remain visible above the current field.
+			const agent = definition(buf.profile);
+			const screen = buf.getVisibleText?.() ?? '';
+			const input = regions(agent.promptRegion?.(screen) ?? screen);
+			if (!matchRule(agent.screens, input, buf.hooks)?.numbered) return;
 		}
-		if (matchedRule?.event) {
-			const patternKey = matchedRule.id;
-			if (
-				CODEX_BLOCKED_RULE_IDS.has(buf.lastNotifiedPattern)
-				&& !CODEX_BLOCKED_RULE_IDS.has(patternKey)
-			) {
-				this.emit(sessionId, { kind: 'activity_update', agentActivity: 'unblocked' });
-			}
-			if (buf.lastNotifiedPattern !== patternKey) {
-				buf.lastNotifiedPattern = patternKey;
-				this.emit(sessionId, matchedRule.event(input));
-			}
-			return;
-		}
-
-		// If none matched, clear the last pattern so future matches can fire
-		if (CODEX_BLOCKED_RULE_IDS.has(buf.lastNotifiedPattern)) {
-			this.emit(sessionId, { kind: 'activity_update', agentActivity: 'unblocked' });
-		}
+		buf.blocked = false;
+		buf.sampledPrompt = false;
 		buf.lastNotifiedPattern = '';
 	}
 
-	private emit(sessionId: string, event: OutputEvent): void {
-		for (const cb of this.listeners) {
-			try { cb(sessionId, event); } catch { /* ignore */ }
+	/** Clean up when a session is destroyed. */
+	removeSession(sessionId: string): void {
+		const buf = this.sessionBuffers.get(sessionId);
+		buf?.idleTimer?.();
+		buf?.sampleTimer?.();
+		this.sessionBuffers.delete(sessionId);
+		this.questions.delete(sessionId);
+	}
+
+	private checkPatterns(sessionId: string, settled: boolean, rendered?: string): void {
+		const buf = this.sessionBuffers.get(sessionId);
+		if (!buf) return;
+		let text = '';
+		try {
+			text = rendered ?? buf.getVisibleText?.() ?? '';
+		} catch {
+			// The tab may have closed while the sample was pending.
 		}
+		const agent = definition(buf.profile);
+		const recent = buf.lastLines.join('\n');
+		const screen = rendered ?? (buf.getVisibleText ? text : recent);
+		const input = regions(agent.promptRegion?.(screen) ?? screen, recent);
+		const questions = this.questions.get(sessionId);
+		if (questions) {
+			input.recentActions = buf.lastLines.filter(line =>
+				!questions.some(text => line.includes(text))).join('\n');
+		}
+		// A fallback profile supplies generic notifications, but the actual
+		// agent still owns its rendered permission dialogs.
+		const actual = buf.agentKind ? definition(buf.agentKind) : agent;
+		const renderedRule = matchRule(actual.screens, input, buf.hooks);
+		const rule = actual === agent || renderedRule?.outcome.type === 'screen'
+			? renderedRule : matchRule(agent.screens, input, buf.hooks);
+		const outcome = rule?.outcome;
+		if (rendered !== undefined && !(outcome?.type === 'screen' && outcome.state === 'working')) return;
+		// A structured approval is actionable on the first sample. Never replay
+		// its option text through the delayed generic notification rules.
+		if (outcome?.type === 'screen' && outcome.permission) {
+			const pattern = outcome.message;
+			const message = typeof pattern === 'string' ? pattern : (pattern && input.lines.match(pattern)?.[0]) ?? '';
+			buf.lastLines = [];
+			if (buf.permission && (!buf.permission.answered || buf.permission.screen === input.lines)) return;
+			if (this.emit(sessionId, { kind: 'action_needed', agentActivity: 'blocked', permission: true, message })) {
+				buf.permission = { screen: input.lines, answered: false };
+				buf.lastNotifiedPattern = '';
+			}
+			return;
+		}
+		if (buf.permission !== undefined) {
+			// Navigation or a partial redraw can temporarily hide the selected row.
+			if (!buf.permission.answered) {
+				buf.lastLines = [];
+				return;
+			}
+			buf.permission = undefined;
+		}
+		const blocked = outcome?.type === 'screen' && outcome.state === 'blocked';
+		if (agent.screenDelayMs && !settled) {
+			if (buf.hooks && buf.idleComposer?.test(input.lines)) {
+				this.emit(sessionId, { kind: 'screen', screen: 'idle' });
+			}
+			// Prompt state can change during redraws. Preserve the original
+			// quiet threshold for the notification and sound.
+			if (!!buf.sampledPrompt !== blocked && buf.onPrompt?.(blocked) === false) return;
+			buf.sampledPrompt = blocked;
+			return;
+		}
+		const question = outcome?.type === 'screen' && outcome.questionKeys;
+		if (buf.blocked === 'question' ? !question : buf.blocked && !blocked && outcome?.type !== 'screen') {
+			if (!this.emit(sessionId, { kind: 'activity_update', agentActivity: 'unblocked' })) return;
+			buf.blocked = false;
+		}
+		const key = rule?.id ?? '';
+		if (key === buf.lastNotifiedPattern) return;
+		let accepted = true;
+		if (outcome?.type === 'notify') {
+			accepted = this.emit(sessionId, { kind: outcome.notification, message: buf.lastLine });
+		} else if (outcome?.type === 'screen') {
+			if (outcome.state === 'blocked') {
+				const pattern = outcome.message;
+				const message = typeof pattern === 'string' ? pattern
+					: pattern && (input.lines.match(pattern)?.[0] ?? input.flat.match(pattern)?.[0]);
+				accepted = this.emit(sessionId, { kind: 'action_needed', message: message ?? '', agentActivity: 'blocked',
+					...(question && { questionKeys: question }) });
+			} else {
+				accepted = this.emit(sessionId, { kind: 'screen', screen: outcome.interrupt ? 'interrupted' : outcome.state });
+			}
+		}
+		buf.lastNotifiedPattern = accepted ? key : '';
+		if (accepted) buf.blocked = question ? 'question' : blocked;
+	}
+
+	private emit(sessionId: string, event: OutputEvent): boolean {
+		let accepted = true;
+		for (const cb of this.listeners) {
+			try { if (cb(sessionId, event) === false) accepted = false; } catch { /* ignore */ }
+		}
+		return accepted;
 	}
 
 	destroy(): void {
 		for (const buf of this.sessionBuffers.values()) {
-			if (buf.idleTimer) clearTimeout(buf.idleTimer);
+			buf.idleTimer?.();
+			buf.sampleTimer?.();
 		}
 		this.sessionBuffers.clear();
+		this.questions.clear();
 		this.listeners.clear();
 	}
 }

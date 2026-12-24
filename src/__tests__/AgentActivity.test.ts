@@ -1,12 +1,21 @@
+import { preToolUseActivityEvent } from '../agents/ClaudeHooks';
 import { describe, it, expect } from 'vitest';
 import {
+	isAgentSignal,
 	nextAgentActivity,
 	hookActivityEvent,
-	preToolUseActivityEvent,
 	countBlockedSessions,
 	isBlockedClearingInput
 } from '../AgentActivity';
 import type { AgentActivityState, SessionStatus } from '../types';
+
+it('excludes local unblock and generated titles from agent signals', () => {
+	expect(isAgentSignal('user-input')).toBe(false);
+	expect(isAgentSignal('osc-clear-idle', 'default')).toBe(false);
+	expect(isAgentSignal('osc-clear-idle', 'observed')).toBe(true);
+	expect(isAgentSignal('hook-blocked')).toBe(true);
+	expect(isAgentSignal('hook-stop')).toBe(true);
+});
 
 describe('nextAgentActivity', () => {
 	const ALL_STATES: AgentActivityState[] = ['working', 'blocked', 'idle', 'unknown'];
@@ -143,7 +152,12 @@ describe('isBlockedClearingInput', () => {
 	});
 
 	it('accepts input containing Enter (typed answer + submit)', () => {
-		expect(isBlockedClearingInput('x\r')).toBe(true);
+		expect(isBlockedClearingInput('abc\r')).toBe(true);
+	});
+
+	it('keeps blocked for an editing newline alone', () => {
+		expect(isBlockedClearingInput('\x1b\r')).toBe(false);
+		expect(isBlockedClearingInput('abc\x1b\r')).toBe(true);
 	});
 
 	it('accepts a lone Esc (cancel key)', () => {
@@ -207,5 +221,22 @@ describe('preToolUseActivityEvent', () => {
 
 	it('does not move the state when tool_name is absent', () => {
 		expect(preToolUseActivityEvent(undefined)).toBeNull();
+	});
+});
+
+describe('Codex title transitions', () => {
+	for (const from of ['unknown', 'idle', 'working', 'blocked'] as const) {
+		it(`Action Required sets blocked from ${from}`, () => {
+			expect(nextAgentActivity(from, 'osc-blocked')).toBe('blocked');
+		});
+		it(`plain title sets idle from ${from}`, () => {
+			expect(nextAgentActivity(from, 'osc-clear-idle')).toBe('idle');
+		});
+	}
+	it('clears approval on a plain title without requiring user input or a hook', () => {
+		const blocked = nextAgentActivity('working', 'osc-blocked');
+		expect(nextAgentActivity(blocked, 'osc-idle')).toBe('blocked');
+		expect(nextAgentActivity(blocked, 'osc-clear-idle')).toBe('idle');
+		expect(nextAgentActivity(blocked, 'osc-working')).toBe('working');
 	});
 });

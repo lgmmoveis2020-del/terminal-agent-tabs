@@ -13,6 +13,10 @@ export type AgentActivityEvent =
 	| 'osc-working'
 	/** OSC title with a U+2733 prefix (agent is waiting). */
 	| 'osc-idle'
+	/** Codex Action Required title: an approval is waiting for an answer. */
+	| 'osc-blocked'
+	/** Codex plain title: turn ended or approval cleared, including blocked. */
+	| 'osc-clear-idle'
 	/** Notification hook: the agent is waiting for the user's answer. */
 	| 'hook-blocked'
 	/** Strict visible-screen rule: a hook-less CLI is waiting for an answer. */
@@ -22,14 +26,25 @@ export type AgentActivityEvent =
 	/** Stop hook: task_complete (turn ended). */
 	| 'hook-stop'
 	/** The user typed into the terminal (any real PTY input). */
-	| 'user-input';
+	| 'user-input'
+	| 'screen-idle'
+	| 'screen-working'
+	| 'screen-ready'
+	| 'hook-working';
+
+// Only real changes driven by the agent can satisfy wait since=.
+// Enter and Esc can clear a blocked state locally before the agent responds.
+export function isAgentSignal(event: AgentActivityEvent, source?: 'observed' | 'default'): boolean {
+	return source !== 'default' && event !== 'user-input';
+}
 
 /**
  * Compute the next activity state for an observed event.
  *
  * - 'osc-working' wins unconditionally: a running spinner is definitive
  *   evidence the user already answered, so it also clears 'blocked'.
- * - 'hook-stop' ends the turn: idle, clearing 'blocked' too.
+ * - 'hook-stop' and 'osc-clear-idle' set idle, clearing 'blocked' too.
+ * - 'osc-blocked' sets blocked regardless of the previous state.
  * - 'osc-idle' must NOT demote 'blocked': while a permission prompt is on
  *   screen the title carries the same U+2733 prefix as plain idle (measured
  *   in issue #28), and title re-emissions (e.g. summary updates) would
@@ -46,13 +61,20 @@ export function nextAgentActivity(
 	event: AgentActivityEvent
 ): AgentActivityState {
 	switch (event) {
+		case 'screen-ready':
+			return current === 'unknown' ? 'idle' : current;
+		case 'screen-working':
+		case 'hook-working':
 		case 'osc-working':
 			return 'working';
+		case 'osc-blocked':
 		case 'hook-blocked':
 		case 'screen-blocked':
 			return 'blocked';
 		case 'screen-unblocked':
 			return current === 'blocked' ? 'unknown' : current;
+		case 'screen-idle':
+		case 'osc-clear-idle':
 		case 'hook-stop':
 			return 'idle';
 		case 'osc-idle':
@@ -65,7 +87,8 @@ export function nextAgentActivity(
 /**
  * Whether a chunk of terminal input is a deliberate answer that should clear
  * 'blocked' (fire 'user-input'): it contains Enter (\r), or is exactly a
- * lone Esc (the cancel key).
+ * lone Esc (the cancel key). Option+Enter (Esc then Return) inserts a
+ * line break while editing, so exclude that exact sequence.
  *
  * xterm's onData is NOT keystrokes-only. Claude Code enables focus
  * reporting, so merely focusing/blurring the tab emits \x1b[I / \x1b[O —
@@ -77,7 +100,26 @@ export function nextAgentActivity(
  * their rendered screen.
  */
 export function isBlockedClearingInput(data: string): boolean {
-	return data.includes('\r') || data === '\x1b';
+	return (data !== '\x1b\r' && data.includes('\r')) || data === '\x1b';
+}
+
+// Keep CSI and SS3 keys intact so their Esc prefix and numeric parameters
+// cannot submit a question. Other Alt combinations also form one key.
+export function answersQuestion(data: string, keys: readonly string[]): boolean {
+	// eslint-disable-next-line no-control-regex -- terminal key sequences
+	const key = /\x1b(?:\[[0-?]*[ -/]*[@-~]|O[ -~]|[^\x1b])|[\s\S]/gu;
+	let match;
+	while ((match = key.exec(data))) {
+		if (keys.includes(match[0])) return true;
+	}
+	return false;
+}
+
+// xterm onData also carries navigation keys, mouse/focus reports and
+// terminal replies. Only an answer can supersede a pending permission.
+export function isPromptAnswer(data: string): boolean {
+	if (data.startsWith('\x1b')) return data === '\x1b' || data.startsWith('\x1b[200~');
+	return data === '\x03' || data.includes('\r') || /[^\p{Cc}]/u.test(data);
 }
 
 /**
@@ -96,25 +138,6 @@ export function countBlockedSessions(
 		}
 	}
 	return count;
-}
-
-/**
- * Map a PreToolUse hook (by tool_name) to an activity event, or null when
- * the tool must not move the state.
- *
- * AskUserQuestion renders its picker UI without firing any Notification hook
- * (no 'permission_prompt'), so its PreToolUse line is the only signal that
- * the agent is now waiting on the user. Every other tool (Bash, Edit, ...)
- * is just the agent working — no transition.
- *
- * Browsing the picker (arrow keys) does not clear 'blocked' — only a
- * submitted answer does (Enter / lone Esc via isBlockedClearingInput, or
- * the restarted turn's braille title).
- */
-export function preToolUseActivityEvent(
-	toolName: string | undefined
-): AgentActivityEvent | null {
-	return toolName === 'AskUserQuestion' ? 'hook-blocked' : null;
 }
 
 /**
